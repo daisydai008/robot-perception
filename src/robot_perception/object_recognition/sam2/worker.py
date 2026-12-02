@@ -1,6 +1,7 @@
 """Private one-shot worker for Sam2Provider; --help loads no model or ROS stack."""
 import argparse
 from dataclasses import asdict
+import gc
 import hashlib
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import sys
 from .protocol import (VERSION, encode_header, read_exact, read_header,
                              snapshot_from_header)
 from .provider import CONFIG_NAME, Sam2Prompt
+from .detector import GroundingDinoConfig, TARGET_TEXT, select_box
 from ..types import MAX_RGB_BYTES
 
 
@@ -23,22 +25,64 @@ def _check_assets(model):
     return source, checkpoint
 
 
-def _predict(predictor, snapshot, prompt, np):
-    """Keep original dimensions and holes; only channel-order conversion is applied."""
+def _snapshot_rgb(snapshot, np):
+    """One original-size writable RGB buffer for BOTH detector and SAM2."""
     frame = snapshot.frame
     image = np.frombuffer(snapshot.data, dtype=np.uint8).reshape(frame.height, frame.width, 3)
     if frame.rgb_encoding == 'bgr8':
         image = image[:, :, ::-1]
     # Snapshot bytes stay immutable; torchvision needs its own writable buffer
     # even when the RGB view is already contiguous (ascontiguousarray may alias).
-    image = np.array(image, copy=True, order='C')
+    return np.array(image, copy=True, order='C')
+
+
+def _detect_box(image, config, torch):
+    """Transformers 5.25.0 API; local HF Tiny assets, ordinary FP32 CUDA ops.
+
+    Hub kernels are disabled explicitly; no download or custom CUDA toolchain.
+    Release detector state before allocating SAM2; no simultaneous model cache.
+    """
+    try:
+        from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
+    except ImportError as exc:
+        raise RuntimeError('automatic bbox requires Transformers 5.25.0 in the configured worker Python') from exc
+    processor = model = inputs = outputs = results = result = None
+    try:
+        processor = AutoProcessor.from_pretrained(
+            config.model_dir, local_files_only=True, trust_remote_code=False)
+        model = AutoModelForZeroShotObjectDetection.from_pretrained(
+            config.model_dir, local_files_only=True, trust_remote_code=False,
+            use_safetensors=True, dtype=torch.float32, use_kernels=False,
+            attn_implementation='eager').to(device='cuda', dtype=torch.float32)
+        model.eval()
+        inputs = processor(images=image, text=TARGET_TEXT + '.', return_tensors='pt',
+                           input_data_format='channels_last').to('cuda')
+        with torch.inference_mode():
+            outputs = model(**inputs)
+        results = processor.post_process_grounded_object_detection(
+            outputs, inputs.input_ids, threshold=config.box_threshold,
+            text_threshold=config.text_threshold, target_sizes=[image.shape[:2]])
+        if len(results) != 1:
+            raise ValueError('Grounding DINO must return exactly one image result')
+        result = results[0]
+        return select_box(result['boxes'].detach().cpu().tolist(),
+                          result['scores'].detach().cpu().tolist(), result['text_labels'],
+                          image.shape[1], image.shape[0], config)
+    finally:
+        processor = model = inputs = outputs = results = result = None
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def _predict(predictor, image, prompt, np):
+    """Keep original dimensions and holes; never repair or select mask components."""
     predictor.set_image(image)
     masks, _, _ = predictor.predict(
         point_coords=np.asarray(prompt.points, dtype=np.float32) if prompt.points else None,
         point_labels=np.asarray(prompt.labels, dtype=np.int32) if prompt.points else None,
         box=np.asarray(prompt.box, dtype=np.float32) if prompt.box is not None else None,
         multimask_output=False, return_logits=False, normalize_coords=True)
-    if masks.shape != (1, frame.height, frame.width):
+    if masks.shape != (1, image.shape[0], image.shape[1]):
         raise ValueError('SAM2 returned wrong shape or multiple masks')
     if not np.all((masks == 0) | (masks == 1)):
         raise ValueError('SAM2 returned nonbinary/nonfinite mask')
@@ -53,31 +97,41 @@ def run(request, data):
     snapshot = snapshot_from_header(request, data)
     if hashlib.sha256(data).hexdigest() != request['rgb_sha256']:
         raise ValueError('RGB payload digest mismatch')
-    values = request['prompt']
-    prompt = Sam2Prompt(box=tuple(values['box']) if values['box'] is not None else None,
-                       points=tuple(tuple(p) for p in values['points']),
-                       labels=tuple(values['labels']))
-    prompt.validate(snapshot.frame.width, snapshot.frame.height)
+    detector = request.get('detector')
+    if detector is None:
+        values = request['prompt']
+        prompt = Sam2Prompt(box=tuple(values['box']) if values['box'] is not None else None,
+                           points=tuple(tuple(p) for p in values['points']),
+                           labels=tuple(values['labels']))
+        prompt.validate(snapshot.frame.width, snapshot.frame.height)
+    else:
+        if request['prompt'] is not None or snapshot.frame.session.object_id != 'KettleBlack':
+            raise ValueError('automatic bbox requires KettleBlack and prompt=None')
+        detector = GroundingDinoConfig(**detector)
     source, checkpoint = _check_assets(request['model'])
     # These are deliberately worker-only imports, after request/asset validation.
     import numpy as np
     import torch
-    import sam2
-    from sam2.build_sam import build_sam2
-    from sam2.sam2_image_predictor import SAM2ImagePredictor
-    if Path(sam2.__file__).resolve().parent != source / 'sam2':
-        raise ValueError('imported SAM2 is not the explicitly configured source')
     if not torch.cuda.is_available():
         raise RuntimeError('configured SAM2 worker has no CUDA device; no CPU fallback')
     if 'NVIDIA_TF32_OVERRIDE' in os.environ:
         raise RuntimeError('NVIDIA_TF32_OVERRIDE must be absent')
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
+    image = _snapshot_rgb(snapshot, np)
+    if detector is not None:
+        prompt = Sam2Prompt(box=_detect_box(image, detector, torch))
+        prompt.validate(snapshot.frame.width, snapshot.frame.height)
+    import sam2
+    from sam2.build_sam import build_sam2
+    from sam2.sam2_image_predictor import SAM2ImagePredictor
+    if Path(sam2.__file__).resolve().parent != source / 'sam2':
+        raise ValueError('imported SAM2 is not the explicitly configured source')
     model = build_sam2(CONFIG_NAME, ckpt_path=str(checkpoint), device='cuda', mode='eval',
                        apply_postprocessing=False)
     predictor = SAM2ImagePredictor(model, max_hole_area=0, max_sprinkle_area=0)
     with torch.inference_mode():
-        mask = _predict(predictor, snapshot, prompt, np)
+        mask = _predict(predictor, image, prompt, np)
     response = dict(version=VERSION, status='ok', request_id=request['request_id'],
                     frame=asdict(snapshot.frame), rgb_sha256=request['rgb_sha256'],
                     encoding='mono8', step=snapshot.frame.width, payload_bytes=len(mask))

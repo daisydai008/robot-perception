@@ -1,8 +1,9 @@
 """No-motion one-shot recognition; no clock lease, live tracking or age certificate.
 
-Import and --help load neither ROS nor CUDA/models. The prompt directory must
-be new: inspect snapshot.ppm and atomically write prompt.json bound to the exact
-Frame and rgb_sha256 in snapshot.json. Headers are never rewritten.
+Import and --help load neither ROS nor CUDA/models. Choose automatic bbox with
+an explicit local Grounding DINO Tiny model directory, or a NEW manual prompt
+directory. Automatic mode never creates or waits for prompt files. Manual
+prompt.json must bind to the exact Frame and rgb_sha256. Headers are unchanged.
 """
 import argparse
 from dataclasses import asdict
@@ -14,6 +15,7 @@ from ..client import RecognitionClient
 from ..types import Frame0Limits, RecognitionError
 from ..sam2.prompt import CurrentSnapshotPrompt
 from ..sam2.provider import Sam2Config, Sam2Provider
+from ..sam2.detector import GroundingDinoConfig
 
 
 def run_frame0(client, provider, *, limits):
@@ -36,17 +38,22 @@ def parser():
         description='One-shot KettleBlack frame0 pose, no robot motion or freshness certification.',
         epilog='Uses only RecognizeFrame0: one current snapshot, one SAM mask, one paired registration, '
                'then server drain. No clock-map, lease, first_tracking or live cache. '
-               'Write prompt.json in the NEW prompt-dir with the exact frame/rgb_sha256 from '
+               'Automatic mode uses local Grounding DINO Tiny (Transformers 5.25.0 API), '
+               'color-neutral kettle text, provisional score/text/duplicate-IoU thresholds 0.35/0.25/0.9; '
+               'zero or distinct multiple candidates fail without fallback. '
+               'Manual mode: write prompt.json in the NEW prompt-dir with the exact frame/rgb_sha256 from '
                'snapshot.json plus prompt: {"box":[x0,y0,x1,y1]} or points/labels. '
                'Coordinates refer to snapshot.ppm; original source stamps are preserved. '
                'base_link is not a certified robot base.')
     p.add_argument('--namespace', default='/fp107')
-    p.add_argument('--prompt-dir', required=True, help='fresh per-call directory; must not exist')
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--prompt-dir', help='manual: fresh per-call directory; must not exist')
+    mode.add_argument('--detector-model-dir', help='automatic: absolute existing local HF Grounding DINO Tiny directory; offline only')
     p.add_argument('--sam-python', required=True)
     p.add_argument('--sam-source', required=True)
     p.add_argument('--sam-checkpoint', required=True)
     p.add_argument('--timeout', type=float, default=240.)
-    p.add_argument('--mask-timeout', type=float, default=120., help='includes waiting for current prompt')
+    p.add_argument('--mask-timeout', type=float, default=120., help='includes detector + SAM cold starts, or waiting for manual prompt')
     p.add_argument('--cleanup-timeout', type=float, default=15.)
     return p
 
@@ -60,9 +67,12 @@ def main(argv=None):
         if 'NVIDIA_TF32_OVERRIDE' in os.environ:
             raise ValueError('NVIDIA_TF32_OVERRIDE must be absent, including empty/0')
         limits = Frame0Limits(args.timeout, args.mask_timeout, args.cleanup_timeout)
-        provider = CurrentSnapshotPrompt(Sam2Provider(Sam2Config(
-            args.sam_python, args.sam_source, args.sam_checkpoint,
-            timeout_s=args.mask_timeout)), args.prompt_dir)
+        config = Sam2Config(args.sam_python, args.sam_source, args.sam_checkpoint,
+                            timeout_s=args.mask_timeout)
+        if args.detector_model_dir is not None:
+            provider = Sam2Provider(config, detector=GroundingDinoConfig(args.detector_model_dir))
+        else:
+            provider = CurrentSnapshotPrompt(Sam2Provider(config), args.prompt_dir)
         from ..ros import RosTransport
         client = RecognitionClient(RosTransport(namespace=args.namespace))
         record = run_frame0(client, provider, limits=limits)

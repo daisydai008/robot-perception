@@ -7,6 +7,7 @@ Transport integration lives in .ros; custom providers and transports use .types.
 from .client import RecognitionClient
 from .tracking.object_pose import ObjectPoseAdapter, ObjectPoseMeasurement
 from .sam2.provider import Sam2Config, Sam2Provider, Sam2Prompt
+from .sam2.detector import GroundingDinoConfig
 from .sam2.prompt import CurrentSnapshotPrompt
 from .types import (
     Cancelled, CleanupFailed, Frame0Limits, Frame0Result, Initialization,
@@ -17,7 +18,7 @@ from .types import (
 __all__ = [
     'RecognitionClient', 'ObjectPoseAdapter', 'ObjectPoseMeasurement',
     'Frame0Limits', 'Frame0Result', 'Initialization', 'Observation',
-    'Sam2Config', 'Sam2Provider', 'Sam2Prompt', 'CurrentSnapshotPrompt',
+    'Sam2Config', 'Sam2Provider', 'Sam2Prompt', 'CurrentSnapshotPrompt', 'GroundingDinoConfig',
     'RecognitionError', 'Unavailable', 'RepeatedObservation', 'Cancelled',
     'CleanupFailed', 'InitializationFailed', 'InitializationTimeout',
 ]

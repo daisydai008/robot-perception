@@ -2,8 +2,10 @@
 
 Construct Sam2Provider(Sam2Config(python_executable=..., source_dir=...,
 checkpoint=...)), and pass it as RecognitionClient.initialize's mask_provider.
-The prompt is Sam2Prompt(box=(x0, y0, x1, y1)) and/or labelled pixel points.
-There is no detector, automatic retry, mask repair, or tracking callback here.
+Manual mode takes Sam2Prompt(box=(x0, y0, x1, y1)) and/or labelled pixel points.
+With detector=GroundingDinoConfig(model_dir=...), pass prompt=None: the same
+worker detects one kettle on the frozen RGB before SAM2. No prompt files,
+automatic retry, manual fallback, mask repair, or tracking callback are used.
 
 Every call loads the model in a new process and releases it before returning.
 Configure Frame0Limits.mask_timeout_s for this cold start, and cleanup_timeout_s
@@ -25,6 +27,7 @@ import time
 from typing import Optional, Tuple
 import uuid
 
+from .detector import GroundingDinoConfig
 from .protocol import HEADER_LIMIT, VERSION, decode_header, encode_header
 from ..types import (Busy, Cancellation, CleanupFailed, Mask, SegmentationFailed,
                     Snapshot, positive)
@@ -104,8 +107,11 @@ class Sam2Config:
 
 class Sam2Provider:
     """Session-isolated callable; overlapping calls fail rather than queue."""
-    def __init__(self, config: Sam2Config):
+    def __init__(self, config: Sam2Config, *, detector: Optional[GroundingDinoConfig] = None):
+        if detector is not None and not isinstance(detector, GroundingDinoConfig):
+            raise ValueError('detector must be GroundingDinoConfig or None')
         self.config = config
+        self.detector = detector
         self._lock = threading.Lock()
         self._unreaped = None
 
@@ -122,10 +128,10 @@ class Sam2Provider:
         env['PYTHONPATH'] = os.pathsep.join((str(Path(__file__).resolve().parents[3]),
                                            self.config.source_dir))
         env.update(PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1',
-                   HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
+                   HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', USE_HUB_KERNELS='NO')
         return env
 
-    def __call__(self, snapshot: Snapshot, prompt: Sam2Prompt,
+    def __call__(self, snapshot: Snapshot, prompt: Optional[Sam2Prompt],
                  cancellation: Cancellation) -> Mask:
         if not self._lock.acquire(blocking=False):
             raise Busy('SAM2 provider already owns a segmentation process')
@@ -138,13 +144,20 @@ class Sam2Provider:
                 self._unreaped = None
             cancellation.raise_if_cancelled()
             snapshot.validate()
-            if not isinstance(prompt, Sam2Prompt):
-                raise ValueError('SAM2 requires an explicit Sam2Prompt')
-            prompt.validate(snapshot.frame.width, snapshot.frame.height)
+            if self.detector is None:
+                if not isinstance(prompt, Sam2Prompt):
+                    raise ValueError('SAM2 requires an explicit Sam2Prompt')
+                prompt.validate(snapshot.frame.width, snapshot.frame.height)
+            else:
+                if prompt is not None:
+                    raise ValueError('automatic bbox mode requires prompt=None; no manual override')
+                if snapshot.frame.session.object_id != 'KettleBlack':
+                    raise ValueError('automatic bbox supports only KettleBlack (kettle)')
             request = dict(version=VERSION, request_id=str(uuid.uuid4()),
                            frame=asdict(snapshot.frame),
                            rgb_sha256=hashlib.sha256(snapshot.data).hexdigest(),
-                           prompt=asdict(prompt),
+                           prompt=asdict(prompt) if prompt is not None else None,
+                           detector=asdict(self.detector) if self.detector is not None else None,
                            model=dict(source_dir=self.config.source_dir,
                                       checkpoint=self.config.checkpoint,
                                       config_name=self.config.config_name))

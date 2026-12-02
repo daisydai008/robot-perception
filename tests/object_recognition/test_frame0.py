@@ -3,6 +3,11 @@ from dataclasses import replace
 import contextlib
 import io
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -137,23 +142,31 @@ class Frame0Tests(unittest.TestCase):
 
     def test_cli_runs_real_wrapper_and_prints_only_after_cleanup(self):
         import robot_perception.object_recognition.frame0.cli as cli
-        args = ['--prompt-dir', '/new', '--sam-python', '/python', '--sam-source', '/source', '--sam-checkpoint', '/checkpoint']
-        for fail_close in (False, True):
+        base = ['--sam-python', '/python', '--sam-source', '/source', '--sam-checkpoint', '/checkpoint']
+        for mode, fail_close in (('manual', False), ('manual', True), ('automatic', False), ('automatic', True)):
+            args = base + (['--prompt-dir', '/new'] if mode == 'manual' else ['--detector-model-dir', '/detector'])
             transport = Frame0Transport()
             def close(timeout):
                 self.assertEqual(out.getvalue(), '')
                 if fail_close: raise CleanupFailed('local drain')
                 transport.closed = True
             transport.close = close
-            with self.subTest(fail_close=fail_close), \
+            with self.subTest(mode=mode, fail_close=fail_close), \
                  patch.object(cli, 'Sam2Config') as config, \
+                 patch.object(cli, 'GroundingDinoConfig') as detector, \
                  patch.object(cli, 'Sam2Provider', return_value=mask_provider) as sam, \
                  patch.object(cli, 'CurrentSnapshotPrompt', return_value=mask_provider) as prompt, \
                  patch('robot_perception.object_recognition.ros.RosTransport', return_value=transport), \
                  contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(main(args), 2 if fail_close else 0)
-            sam.assert_called_once_with(config.return_value)
-            prompt.assert_called_once_with(mask_provider, '/new')
+            if mode == 'manual':
+                sam.assert_called_once_with(config.return_value)
+                prompt.assert_called_once_with(mask_provider, '/new')
+                detector.assert_not_called()
+            else:
+                sam.assert_called_once_with(config.return_value, detector=detector.return_value)
+                detector.assert_called_once_with('/detector')
+                prompt.assert_not_called()
             self.assertEqual(len(transport.masks), 1)
             if fail_close:
                 self.assertEqual(out.getvalue(), '')
@@ -167,3 +180,63 @@ class Frame0Tests(unittest.TestCase):
                 self.assertEqual(value['frame']['source'], value['source'])
                 self.assertTrue(transport.closed)
                 self.assertEqual(err.getvalue(), '')
+
+    def test_cli_requires_exactly_one_bbox_mode_and_missing_assets_never_start_transport(self):
+        import robot_perception.object_recognition.frame0.cli as cli
+        base = ['--sam-python', '/python', '--sam-source', '/source', '--sam-checkpoint', '/checkpoint']
+        for flags in ([], ['--prompt-dir', '/new', '--detector-model-dir', '/detector']):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                cli.parser().parse_args(base + flags)
+            self.assertEqual(error.exception.code, 2)
+        with tempfile.TemporaryDirectory(prefix='frame0-missing-') as root, \
+             patch.object(cli, 'Sam2Config'), patch.object(cli, 'CurrentSnapshotPrompt') as prompt, \
+             patch('robot_perception.object_recognition.ros.RosTransport') as transport, \
+             contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main(base + ['--detector-model-dir', str(Path(root)/'missing')]), 2)
+            self.assertIn('existing absolute local directory', err.getvalue())
+            self.assertEqual(out.getvalue(), '')
+            transport.assert_not_called()
+            prompt.assert_not_called()
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    def test_automatic_exports_imports_and_help_are_model_and_ros_inert(self):
+        import robot_perception.object_recognition.frame0.cli as cli
+        guard = '''
+import importlib.abc
+import runpy
+import sys
+class RejectModels(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in {'numpy','cv2','scipy','torch','torchvision','transformers',
+                                     'PIL','safetensors','sam2','rclpy','sensor_msgs','pyrealsense2'}:
+            raise AssertionError('unexpected optional import: '+fullname)
+sys.meta_path.insert(0, RejectModels())
+'''
+        commands = [guard + '''
+from robot_perception.object_recognition import GroundingDinoConfig, Sam2Provider
+import robot_perception.object_recognition.sam2.worker
+import robot_perception.object_recognition.frame0.cli
+''']
+        for module in ('robot_perception.object_recognition.frame0.cli',
+                       'robot_perception.object_recognition.sam2.worker'):
+            commands.append(guard + f'''
+sys.argv = [{module!r}, '--help']
+try:
+    runpy.run_module({module!r}, run_name='__main__')
+except SystemExit as exc:
+    assert exc.code == 0
+else:
+    raise AssertionError('help must exit')
+''')
+        env = dict(os.environ, PYTHONPATH=str(Path(cli.__file__).resolve().parents[3]),
+                   PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
+        with tempfile.TemporaryDirectory(prefix='frame0-inert-') as root:
+            for index, code in enumerate(commands):
+                result = subprocess.run([sys.executable, '-B', '-s', '-c', code], env=env,
+                                        cwd=root, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if index == 1:
+                    self.assertIn('--detector-model-dir', result.stdout)
+                    self.assertIn('--prompt-dir', result.stdout)
+                    self.assertIn('Transformers 5.25.0 API', ' '.join(result.stdout.split()))
+            self.assertEqual(list(Path(root).iterdir()), [])

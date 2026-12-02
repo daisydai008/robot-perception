@@ -2,7 +2,7 @@
 
 `initialize_frame0()` 与 `read_object_pose()` 面向完整 real sim2real 部署：前者在任务开始或场景 reset 时取得初始物体位姿并建立持续观测，后者在 policy rollout 中向 policy 提供当前物体位姿。frame0 只是开始，不是整个 rollout 的静态替代。
 
-当前实现已是 persistent 链路：Jetson Initialize 与 workstation ObjectPoseAdapter 已接通 registration、seed handoff、first tracking 与持续 Observation 的 session；初始化等到首条有效 tracking 才结束并保持 session，随后 native tracking 随新 RGB-D 在后台更新，read 每拍读取最新观测。2026-11-26 的真实跨机测试跑通了这条链路，但完整 30 Hz policy 尚未通过，见下文实测一节。底层一次性接口 recognize_frame0 的用法见[当前使用](../object_recognition.md)，部署与完整数据见 [Jetson 部署](jetson_deploy.md)。
+当前实现已是 persistent 链路：Jetson Initialize 与 workstation ObjectPoseAdapter 已接通 registration、seed handoff、first tracking 与持续 Observation 的 session；初始化等到首条有效 tracking 才结束并保持 session，随后 native tracking 随新 RGB-D 在后台更新，read 每拍读取最新观测。2026-11-26 的真实跨机测试跑通了这条链路，但完整 30 Hz policy 尚未通过，见下文实测一节。底层一次性接口 recognize_frame0 的用法见 [FoundationPose 使用 skill](../../.pi/skills/foundationpose-usage/SKILL.md)，部署与完整数据见 [Jetson 部署](jetson_deploy.md)。
 
 ## 调用逻辑
 
@@ -35,14 +35,15 @@ session 保持：native tracking 随新 RGB-D 在后台持续更新
 
 ## 使用示例
 
-以下示例聚焦 adapter 的调用顺序；client、provider 与 limits 的完整构造见[当前使用](../object_recognition.md)，这里用注释占位，示例不是可直接运行的完整脚本。
+以下示例聚焦 adapter 的调用顺序；client、provider 与 limits 的完整构造见 [FoundationPose 使用 skill](../../.pi/skills/foundationpose-usage/SKILL.md)，这里用注释占位，示例不是可直接运行的完整脚本。
 
 ```python
 from robot_perception.object_recognition import ObjectPoseAdapter
 
 # 以下三个对象按《当前使用》的环境变量方式创建：
 client = ...    # RecognitionClient(RosTransport(namespace="/fp107"))
-provider = ...  # 本次调用的 CurrentSnapshotPrompt（要求 prompt directory 尚不存在）
+provider = ...  # manual：CurrentSnapshotPrompt（prompt directory 须尚不存在）
+                # automatic：Sam2Provider(sam_config, detector=GroundingDinoConfig(model_dir=...))
 limits = ...    # Frame0Limits(timeout_s=240.0, mask_timeout_s=120.0, cleanup_timeout_s=15.0)
 
 try:
@@ -55,7 +56,7 @@ finally:
     client.close(timeout=limits.cleanup_timeout_s)
 ```
 
-再次测量时重新构造 provider 与新的 prompt directory，并针对新的 snapshot 提供当前 prompt；重测会先 reset 旧 session，成功后锚点替换。
+再次测量时，manual 模式重新构造 provider 与新的 prompt directory，并针对新的 snapshot 提供当前 prompt；automatic 模式以同一 detector 配置直接重新初始化。两种模式的每次初始化都获取新的 frozen snapshot 与 session，重测先 reset 旧 session，成功后锚点替换。Automatic 模式的本地 detector 资产已安装，生产查询为 color-neutral `kettle.`（object_id 仍为 KettleBlack）：saved-image 验证已在三张历史保存图上返回目标壶的有效 mask，合成全黑负样本被正确拒绝，live 使用仍未授权；状态与接口见 [FoundationPose 使用 skill](../../.pi/skills/foundationpose-usage/SKILL.md) 的「自动 bbox 模式」，设计与实测证据见 [KettleBlack 自动 bbox 识别](kettleblack_auto_recognition.md)。
 
 ## 一次真实测试（2026-11-26）
 
